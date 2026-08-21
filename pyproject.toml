@@ -51,7 +51,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8.0", "ruff>=0.12"]
+# import-linter supplies the `lint-imports` binary that
+# tests/unit/test_import_boundary.py shells out to. That test asserts the
+# binary is present rather than skipping without it, so an incomplete test
+# extra turns into a failure that reads like a boundary violation.
+test = ["pytest>=8.0", "ruff>=0.12", "import-linter>=2.0"]
 
 [project.urls]
 Homepage = "https://github.com/mahmoudimus/d810-egglog"

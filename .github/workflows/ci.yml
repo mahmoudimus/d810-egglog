@@ -1,23 +1,17 @@
-# Fast PR feedback for the half of this package that can run on a runner.
+# PR feedback for a pure-Python distribution -- no Cython, no compiled
+# extension, nothing to build.
 #
-# This is a PURE-PYTHON distribution -- no Cython, no compiled extension, no
-# per-platform wheels -- so unlike d810-CoBRA there is nothing here to build.
-# What limits this workflow is not a toolchain, it is a dependency:
+# The interesting constraint is the dependency. d810-egglog requires
+# d810-ng>=1.0.0b2, and no such release exists on PyPI (newest is 0.6.6, whose
+# wheel ships neither d810.mba.extension_api nor d810.backends). Sixteen of the
+# twenty unit modules import one of those, so installing the published d810-ng
+# would leave three quarters of the suite uncollectable.
 #
-#   d810-egglog requires d810-ng>=1.0.0b2, and no such release exists. PyPI's
-#   newest d810-ng is 0.6.6, whose wheel ships neither d810.mba.extension_api
-#   nor d810.backends. Sixteen of this package's twenty unit modules import
-#   one of those, so on a runner they cannot be collected, let alone pass.
-#
-# So this job runs the four modules that are genuinely d810-free and asserts
-# they stay green. The list is explicit rather than an --ignore list: a new
-# test that needs d810 should not be silently skipped here, and a new test that
-# does NOT need d810 should be added below on purpose.
-#
-# What this deliberately does NOT prove: that the optimizer, the rule
-# catalogue, the saturation contracts, or the config-v2 profiles work. Those
-# are exercised against a real d810-ng checkout, not here. deploy.yml's install
-# gate is what proves the built artifact is not inert.
+# So the core is taken from source instead, at the branch that carries the
+# extension seam. That is a deliberate trade: pinning CI to a moving branch
+# means an unrelated commit on d810-ng can turn this red. It buys 212 tests
+# instead of 56, which is worth it until 1.0.0b2 is on PyPI -- at which point
+# the `core` checkout below should become a normal `pip install`.
 name: ci
 
 on:
@@ -25,15 +19,73 @@ on:
     push:
         branches: [main]
 
+env:
+    D810_NG_REPO: w00tzenheimer/d810-ng
+    D810_NG_REF: cfg-recon-mainline
+
 jobs:
+    # The whole unit suite, against a real d810 core.
     tests:
+        name: tests (py${{ matrix.python }}, with d810-ng)
         runs-on: ubuntu-latest
         strategy:
             fail-fast: false
             matrix:
-                # Floor is the project's requires-python; ceiling is the newest
-                # interpreter egglog 13.2.0 ships wheels for that this package
-                # is expected to run on.
+                # 3.11 is absent ON PURPOSE, and it is not this package's
+                # limitation. d810.core.plugins declares
+                #     implements: Mapping[str, str] = types.MappingProxyType({})
+                # on a frozen dataclass, and Python 3.11 rejects any default
+                # whose type is unhashable:
+                #     ValueError: mutable default <class 'mappingproxy'> for
+                #     field implements is not allowed: use default_factory
+                # 3.12 relaxed that check to list/dict/set, so the same code
+                # imports fine there. `import d810` therefore fails outright on
+                # 3.11 and no test that touches the core can run.
+                #
+                # The `standalone` job below still covers 3.11, so this
+                # package's own floor stays proven. Once d810-ng switches that
+                # field to default_factory, add "3.11" here.
+                python: ["3.12", "3.13"]
+        steps:
+            - uses: actions/checkout@v4
+
+            # A source checkout, not `pip install git+...`: d810-ng builds
+            # optional Cython speedups, and none of these tests need them --
+            # every module under test imports pure Python. Checking out and
+            # putting src/ on the path skips a toolchain step that could only
+            # add failure modes.
+            - uses: actions/checkout@v4
+              with:
+                  repository: ${{ env.D810_NG_REPO }}
+                  ref: ${{ env.D810_NG_REF }}
+                  path: .d810-ng
+
+            - uses: actions/setup-python@v5
+              with:
+                  python-version: ${{ matrix.python }}
+
+            # import-linter provides `lint-imports`, which
+            # test_import_boundary.py shells out to -- it asserts the binary is
+            # present rather than skipping, so a missing one is a hard failure.
+            # setuptools/wheel are for test_task14_packaging, which builds a
+            # wheel with --no-build-isolation and so needs them in THIS env.
+            - run: pip install pytest "egglog==13.2.0" import-linter setuptools wheel
+
+            - name: Run unit tests
+              env:
+                  PYTHONPATH: src:.d810-ng/src
+              run: pytest tests/unit -q
+
+    # What must hold with no d810 present at all. This is where the declared
+    # 3.11 floor is proven, and it guards the property that makes the package
+    # safe to install: importing it, probing it, and reading its manifest must
+    # never require the core.
+    standalone:
+        name: standalone (py${{ matrix.python }}, no d810)
+        runs-on: ubuntu-latest
+        strategy:
+            fail-fast: false
+            matrix:
                 python: ["3.11", "3.13"]
         steps:
             - uses: actions/checkout@v4
@@ -42,12 +94,11 @@ jobs:
               with:
                   python-version: ${{ matrix.python }}
 
-            # No `pip install .` -- that resolves d810-ng>=1.0.0b2 and fails on
-            # a packaging fact rather than on anything under test. egglog IS
-            # installed, and at the exact audited version, because the probe
-            # test asserts version-pinned behaviour.
             - run: pip install pytest "egglog==13.2.0"
 
+            # Explicit list, not an --ignore list: these are exactly the
+            # modules that must keep working without d810. A new test belongs
+            # here only if that is true of it.
             - name: Run d810-free unit tests
               env:
                   PYTHONPATH: src
@@ -58,11 +109,9 @@ jobs:
                     tests/unit/test_hodur_fixture.py \
                     tests/unit/test_run_egglog_native_performance_ci.py
 
-            # The probe is the contract d810 calls before selecting this
-            # backend, and it is the one runtime behaviour a runner can check
-            # for real. `None` means "the audited Egglog is importable here" --
-            # a known-answer check, not a boolean that only reports that an
-            # import statement ran.
+            # The contract d810 calls before selecting this backend. `None`
+            # means the audited Egglog is importable here -- a known-answer
+            # check, not a boolean reporting that an import statement ran.
             - name: Probe reports the audited Egglog runtime as available
               env:
                   PYTHONPATH: src
@@ -74,11 +123,12 @@ jobs:
                   print("probe OK: audited Egglog runtime available")
                   PY
 
-            - name: Manifest is well-formed
+            - name: Manifest is well-formed without d810 installed
               env:
                   PYTHONPATH: src
               run: |
                   python - <<'PY'
+                  import sys
                   import d810_egglog as pkg
                   m = pkg.MANIFEST
                   assert set(m) >= {"name", "api_version", "provides"}, m
@@ -89,5 +139,7 @@ jobs:
                   # without importing runtime.py and loading Egglog.
                   assert isinstance(m["provides"], str), m
                   assert m["implements"] == {"mba-egraph": "EgglogOptimizer"}, m
+                  # Reading the manifest must not have dragged the core in.
+                  assert "d810" not in sys.modules, "importing the manifest imported d810"
                   print("manifest OK:", m)
                   PY
