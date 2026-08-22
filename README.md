@@ -16,10 +16,49 @@ config-v2 profiles. The probe accepts the audited Egglog 13.2.0 runtime and
 reports an actionable reason when the optional runtime is absent or cannot be
 imported.
 
-Install it alongside d810-ng when the e-graph backend is needed:
+## Installation
+
+Install the extension with the same Python interpreter that IDAPython uses.
+Installing it into a system Python, a shell virtual environment, or another
+IDA installation will not make the backend visible to D810. From IDA's Python
+console, `import sys; print(sys.executable)` shows the interpreter to use.
+
+### Local editable D810 build
+
+For the current development checkouts, install core first and the extension
+second:
 
 ```bash
-python -m pip install d810-egglog
+IDA_PYTHON=/path/to/ida/python
+D810_ROOT=/Users/mahmoud/src/idapro/d810
+D810_EGGLOG_ROOT=/Users/mahmoud/src/idapro/d810-egglog
+
+"$IDA_PYTHON" -m pip install -e "$D810_ROOT"
+"$IDA_PYTHON" -m pip install -e "$D810_EGGLOG_ROOT"
+```
+
+The extension is pure Python, so installing it does not require rebuilding
+D810's Cython speedups. If the core editable checkout itself has not been
+bootstrapped yet, build its speedups separately:
+
+```bash
+cd "$D810_ROOT"
+"$IDA_PYTHON" -m d810.speedups.install
+```
+
+### Released packages
+
+Once a compatible d810-ng release is available, either install the extension
+directly:
+
+```bash
+"$IDA_PYTHON" -m pip install d810-egglog
+```
+
+or use D810's convenience extra:
+
+```bash
+"$IDA_PYTHON" -m pip install "d810-ng[egraph]"
 ```
 
 > **Requires `d810-ng >= 1.0.0b2`, which is not released yet.**
@@ -38,12 +77,41 @@ runtime; when a project selects `mba-egraph`, D810 probes Egglog first and
 then loads the declared `EgglogOptimizer` rule. If the provider is absent or
 unavailable, selection fails with an actionable install/probe error.
 
+### Verify the installation
+
+Check backend discovery through D810 using the same IDAPython interpreter:
+
+```bash
+cd "$D810_ROOT"
+"$IDA_PYTHON" tools/d810cli.py backends
+```
+
+The report must show the `egglog` backend as registered and available. The
+extension also ships a wheel/resource/entry-point verification command:
+
+```bash
+"$IDA_PYTHON" "$D810_EGGLOG_ROOT/tools/verify_install.py"
+```
+
+A healthy installation ends with output similar to:
+
+```text
+entry point: d810.backends -> egglog = d810_egglog:MANIFEST
+probe: audited Egglog runtime available
+OK: d810-egglog 0.1.0 installs, registers, and probes clean
+```
+
+Restart IDA after installing or upgrading the extension. Backend entry-point
+discovery and already-imported Python modules are process-local.
+
+### Install the packaged profiles
+
 Profiles are package resources, not D810 project-manager entries. Install a
 profile explicitly into the D810 configuration directory when you want to use
 one from the IDA UI or a project manager:
 
 ```bash
-python - <<'PY'
+"$IDA_PYTHON" - <<'PY'
 from importlib.resources import files
 from pathlib import Path
 
@@ -53,6 +121,7 @@ resources = files("d810_egglog.profiles")
 for resource in sorted(resources.iterdir(), key=lambda item: item.name):
     if resource.name.endswith(".json"):
         (destination / resource.name).write_bytes(resource.read_bytes())
+        print(f"installed {resource.name}")
 PY
 ```
 
