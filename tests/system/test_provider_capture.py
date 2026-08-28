@@ -34,7 +34,9 @@ def _release_native_hexrays_state():
 from d810.mba.extension_api import compiled_rules_for_families  # noqa: E402
 from d810.mba.extension_api import (  # noqa: E402
     MbaResidualObservationSink,
+    NativeMbaCandidate,
     PendingMbaProviderObservation,
+    profile_typed_term,
 )
 from d810.mba.provider_outcome import (  # noqa: E402
     MbaProviderOutcome,
@@ -151,6 +153,110 @@ class _TerminalProvider(PeepholeSimplificationRule):
     def pending_provider_observation(self):
         pending, self.pending = self.pending, None
         return pending
+
+
+class _PreparedCandidateHost:
+    def __init__(self, candidate):
+        self.candidate = candidate
+
+    def maturities_for_names(self, _names):
+        return (ida_hexrays.MMAT_PREOPTIMIZED,)
+
+    def capture_instruction(self, _instruction):
+        return self.candidate
+
+    def prepare_cross_block(self, candidate, **_kwargs):
+        return candidate
+
+
+def test_real_egglog_provider_publishes_candidate_budget_once(monkeypatch):
+    """A valid prepared Egglog candidate survives admission-budget refusal."""
+
+    store = MbaDiscoveryStore(":memory:")
+    sink = SqliteMbaResidualObservationSink(store)
+    leaf_x = TypedBvTerm(None, 32, leaf_key=("register", "x"))
+    leaf_y = TypedBvTerm(None, 32, leaf_key=("register", "y"))
+    term = TypedBvTerm("add", 32, children=(leaf_x, leaf_y))
+    candidate = NativeMbaCandidate(
+        destination_size=4,
+        term=term,
+        raw_term=term,
+        profile=profile_typed_term(term),
+        native_context=object(),
+    )
+    host = _PreparedCandidateHost(candidate)
+    rule = EgglogOptimizer(host=host)
+    rule.configure(
+        {
+            "families": ["add"],
+            "max_leaves": 1,
+            "max_operator_nodes": 16,
+            "time_budget_ms": 1000,
+            "require_proof": True,
+        }
+    )
+    rule.bind_plugin_services(
+        PluginRuleServices(
+            PluginIdentity("egglog", "d810-egglog", "0.1.0", "task10"),
+            _SinkHost(sink),
+        )
+    )
+    optimizer = PeepholeOptimizer([ida_hexrays.MMAT_PREOPTIMIZED], stats=None)
+    assert optimizer.add_rule(rule)
+    manager = InstructionOptimizerManager.__new__(InstructionOptimizerManager)
+    manager.current_maturity = ida_hexrays.MMAT_PREOPTIMIZED
+    manager._active_optimizers = [optimizer]
+    manager._last_optimizer_tried = None
+    manager._rewrite_seen = defaultdict(set)
+    manager._cycle_quarantined_rule_names = defaultdict(set)
+    manager._scheduled_implementation_names = frozenset()
+    manager._resolve_active_instruction_rule_names = lambda _blk: None
+    manager._residual_admission_cache_key = None
+    manager._residual_admission_cache_value = False
+    manager._has_active_fast_mba_provider = lambda **_kwargs: False
+    manager.analyzer = SimpleNamespace(analyze=lambda _blk, _ins: None)
+    manager.stats = None
+    manager.generate_z3_code = False
+    identity = FunctionExecutionIdentity(
+        input_identity="idb-local:12345678-1234-5678-1234-567812345678",
+        input_identity_provenance="current_idb",
+        external_evidence_allowed=False,
+        database_uuid="12345678-1234-5678-1234-567812345678",
+        database_identity="task10-real-egglog-idb",
+        function_ea=0x401000,
+        function_rva=0x1000,
+        function_fingerprint="task10-real-egglog-function",
+        decompilation_session_id="12345678-1234-5678-1234-567812345679",
+        top_level_epoch=1,
+        maturity="ir.canonical",
+        evidence_generation=1,
+    )
+    context = MbaObservationContext(
+        function_identity=identity,
+        plugin_identity=PluginIdentity("egglog", "d810-egglog", "0.1.0", "task10"),
+        instruction_ea=0x401002,
+        block_serial=7,
+        block_ea=0x401000,
+    )
+    manager._observation_context_for_rule = lambda *_args, **_kwargs: context
+    manager._set_residual_admission = lambda *_args, **_kwargs: None
+    monkeypatch.setattr(optinsn_adapter, "check_ins_mop_size_are_ok", lambda _x: True)
+    blk = SimpleNamespace(
+        mba=SimpleNamespace(maturity=ida_hexrays.MMAT_PREOPTIMIZED, entry_ea=0x401000),
+        serial=7,
+    )
+    ins = SimpleNamespace(
+        opcode=ida_hexrays.m_add,
+        ea=0x401002,
+        d=SimpleNamespace(size=4),
+    )
+
+    assert manager.optimize(blk, ins) is False
+    assert manager.optimize(blk, ins) is False
+    status = dict(store.status_counts().group_counts)
+    assert status[ResidualGroupState.OBSERVED] == 1
+    assert rule.pending_provider_observation() is None
+    store.close()
 
 
 def test_real_instruction_manager_publishes_terminal_provider_once(monkeypatch):

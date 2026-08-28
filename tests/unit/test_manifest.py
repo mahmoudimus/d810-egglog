@@ -97,6 +97,79 @@ def test_plugin_rejects_unknown_ids_and_construction_after_idempotent_close(
         activation.create_implementation("egglog-optimizer")
 
 
+def test_plugin_close_attempts_every_rule_and_clears_activation_state(monkeypatch) -> None:
+    from d810.core.plugins import PluginActivationContext, PluginIdentity
+    from d810_egglog import plugin
+
+    closed: list[str] = []
+
+    class FakeOptimizer:
+        def __init__(self, name):
+            self.name = name
+
+        def bind_mba_host(self, _host):
+            return None
+
+        def close(self):
+            closed.append(self.name)
+            if self.name == "first":
+                raise ValueError("first close failed")
+
+    names = iter(("first", "second"))
+    monkeypatch.setattr(plugin, "native_mba_host_services", lambda: object())
+    monkeypatch.setattr(plugin, "_new_optimizer", lambda _host: FakeOptimizer(next(names)))
+
+    class Host:
+        def require(self, _capability):
+            return object()
+
+    activation = plugin.PLUGIN.activate(
+        PluginActivationContext(
+            identity=PluginIdentity("egglog", None, None, "test"),
+            host=Host(),
+        )
+    )
+    activation.create_implementation("egglog-optimizer")
+    activation.create_implementation("egglog-optimizer")
+
+    with pytest.raises(ExceptionGroup, match="Egglog plugin close failed"):
+        activation.close()
+    assert closed == ["first", "second"]
+    assert activation._rules == []
+    assert activation._context is None
+    assert activation._host is None
+    activation.close()
+
+
+def test_optimizer_close_releases_host_and_transient_state() -> None:
+    pytest.importorskip("ida_hexrays")
+    from d810_egglog.rules.egglog_optimizer import EgglogOptimizer
+
+    class Host:
+        def maturities_for_names(self, _names):
+            return (1,)
+
+    host = Host()
+    optimizer = EgglogOptimizer(host=host)
+    optimizer._pending_provider_observation = object()
+    optimizer._pending_composite_rewrite = object()
+    optimizer._composite_cache = object()
+    optimizer._replay_semantics = object()
+    optimizer._function_budget = object()
+    optimizer._stage_timer = object()
+    optimizer._last_provider_outcome = object()
+    optimizer.close()
+
+    assert optimizer._host is None
+    assert optimizer._pending_provider_observation is None
+    assert optimizer._pending_composite_rewrite is None
+    assert optimizer._composite_cache is None
+    assert optimizer._replay_semantics is None
+    assert optimizer._function_budget is None
+    assert optimizer._stage_timer is None
+    assert optimizer._last_provider_outcome is None
+
+
 def test_project_metadata_declares_the_runtime_python_floor() -> None:
     extension_root = Path(__file__).parents[2]
     metadata = tomllib.loads(

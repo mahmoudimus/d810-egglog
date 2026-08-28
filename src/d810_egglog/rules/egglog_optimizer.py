@@ -200,7 +200,12 @@ def specialize(rule, ast, *, destination_size: int, host=None):
             match_report,
             (CanonicalMbaRuleCatalogueReport, StructuralRuleCatalogueReport),
         ):
-            if match_report.stop_reason.value == AcMatchStopReason.COMPARISON_BUDGET.value:
+            stop_reason = match_report.stop_reason
+            if (
+                stop_reason is not None
+                and getattr(stop_reason, "value", stop_reason)
+                == AcMatchStopReason.COMPARISON_BUDGET.value
+            ):
                 return None
             applications = match_report.applications
         else:
@@ -218,7 +223,12 @@ def specialize(rule, ast, *, destination_size: int, host=None):
                 raw_match_report,
                 (CanonicalMbaRuleCatalogueReport, StructuralRuleCatalogueReport),
             ):
-                if raw_match_report.stop_reason.value == AcMatchStopReason.COMPARISON_BUDGET.value:
+                stop_reason = raw_match_report.stop_reason
+                if (
+                    stop_reason is not None
+                    and getattr(stop_reason, "value", stop_reason)
+                    == AcMatchStopReason.COMPARISON_BUDGET.value
+                ):
                     return None
                 applications = raw_match_report.applications
             else:
@@ -331,10 +341,20 @@ class EgglogOptimizer(PeepholeSimplificationRule):
     def close(self) -> None:
         """Release transient provider state while retaining durable IDB data."""
 
+        self._host = None
+        self._mba_host_bound = False
         self._pending_provider_observation = None
         self._pending_composite_rewrite = None
         self._composite_cache = None
         self._replay_semantics = None
+        self._function_budget = None
+        self._stage_timer = None
+        self._last_provider_outcome = None
+        self._attempt_outcome_index = None
+        self._provider_outcome_capture_depth = 0
+        self._cache_lookup_context = ("disabled", None, 0.0, None)
+        self._replay_fallback_reason = None
+        self._residual_admitted = False
         self.last_extraction_receipt = None
         self.last_rule_family = None
         self.last_rule_provenance = None
@@ -1280,6 +1300,7 @@ class EgglogOptimizer(PeepholeSimplificationRule):
                 use_constants=self.cross_block_constant_preparation,
                 use_def_use=self.cross_block_def_use_preparation,
             )
+            self._create_pending_provider_observation(candidate)
             profile = candidate.profile
             self.last_extraction_receipt = extraction_receipt_for_profile(
                 profile,
@@ -1291,7 +1312,6 @@ class EgglogOptimizer(PeepholeSimplificationRule):
                     extraction_receipt_for_profile(profile, candidate_skip_reason)
                 )
                 return None
-            self._create_pending_provider_observation(candidate)
             self._ensure_catalogue_configured()
             matcher_started = (
                 time.perf_counter() if self.collect_stage_timings else None
@@ -1313,7 +1333,12 @@ class EgglogOptimizer(PeepholeSimplificationRule):
                 match_result,
                 (CanonicalMbaRuleCatalogueReport, StructuralRuleCatalogueReport),
             ):
-                if match_result.stop_reason.value == AcMatchStopReason.COMPARISON_BUDGET.value:
+                stop_reason = match_result.stop_reason
+                if (
+                    stop_reason is not None
+                    and getattr(stop_reason, "value", stop_reason)
+                    == AcMatchStopReason.COMPARISON_BUDGET.value
+                ):
                     self._record_extraction_receipt(
                         extraction_receipt_for_profile(
                             profile,

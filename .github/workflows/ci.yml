@@ -138,7 +138,7 @@ jobs:
                   # incompatible d810 must be able to reject this backend
                   # without importing runtime.py and loading Egglog.
                   assert isinstance(m["provides"], str), m
-                  assert m["implements"] == {"mba-egraph": "EgglogOptimizer"}, m
+                  assert m["implements"] == {"mba-egraph": "egglog-optimizer"}, m
                   # Reading the manifest must not have dragged the core in.
                   assert "d810" not in sys.modules, "importing the manifest imported d810"
                   print("manifest OK:", m)

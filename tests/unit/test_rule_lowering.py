@@ -91,3 +91,34 @@ def test_catalogue_preserves_asymmetric_subtraction_operand_orientation() -> Non
     replacement = report.applications[0][1]
     assert replacement.operation == "sub"
     assert replacement.children == (y, x)
+
+
+def test_catalogue_tolerates_matcher_without_a_stop_reason(monkeypatch) -> None:
+    """A no-match matcher report has no terminal stop reason to inspect."""
+
+    from d810.mba.canonical_pattern import CanonicalPatternMatchReport
+    from d810.mba.certified_rule_compiler import compile_add_rule_catalogue
+    from d810_egglog.rule_lowering import CanonicalMbaRuleCatalogue
+
+    rule = compile_add_rule_catalogue().compiled_rules[0]
+    catalogue = CanonicalMbaRuleCatalogue.from_rules((rule,))
+    pattern = catalogue.patterns[0]
+
+    monkeypatch.setattr(
+        "d810_egglog.rule_lowering.match_canonical_term_pattern",
+        lambda *_args, **_kwargs: CanonicalPatternMatchReport(
+            matches=(),
+            comparisons=0,
+            commuted_branches=0,
+            flattened_nodes=0,
+            stop_reason=None,
+        ),
+    )
+
+    report = catalogue.canonical_applications(
+        pattern.pattern_term,
+        comparison_budget=64,
+    )
+
+    assert report.applications == ()
+    assert report.stop_reason is None

@@ -55,13 +55,22 @@ class _Activation:
         if self._closed:
             return
         self._closed = True
-        for rule in self._rules:
-            close = getattr(rule, "close", None)
-            if callable(close):
-                close()
-        self._rules.clear()
-        self._context = None
-        self._host = None
+        errors: list[BaseException] = []
+        try:
+            for rule in self._rules:
+                close = getattr(rule, "close", None)
+                if not callable(close):
+                    continue
+                try:
+                    close()
+                except BaseException as exc:
+                    errors.append(exc)
+        finally:
+            self._rules.clear()
+            self._context = None
+            self._host = None
+        if errors:
+            raise BaseExceptionGroup("Egglog plugin close failed", errors)
 
 
 class _Plugin:

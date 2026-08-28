@@ -185,6 +185,31 @@ def test_extension_catalogue_reports_matcher_budget_stop() -> None:
     assert report.stop_reason is AcMatchStopReason.COMPARISON_BUDGET
 
 
+def test_saturation_preserves_catalogue_applications_without_stop_reason() -> None:
+    from d810.mba.certified_rule_compiler import compile_add_rule_catalogue
+    from d810_egglog.rule_lowering import CanonicalMbaRuleCatalogueReport
+
+    rule = compile_add_rule_catalogue().compiled_rules[0]
+    candidate = TypedBvTerm(None, 32, value=1)
+    report = CanonicalMbaRuleCatalogueReport(
+        applications=((rule, candidate, 0),),
+        comparisons=0,
+        commuted_branches=0,
+        fixed_binding_count=0,
+        matches=(),
+        stop_reasons=(None,),
+    )
+
+    class _Catalogue:
+        def canonical_applications(self, _term, *, comparison_budget):
+            assert comparison_budget == 256
+            return report
+
+    assert saturation._canonical_rule_applications(_Catalogue(), candidate) == (
+        (rule, candidate, 0),
+    )
+
+
 def test_extension_catalogue_matches_core_canonical_oracle() -> None:
     """Differentially pin order, constraints, deduplication, and budget semantics."""
 
