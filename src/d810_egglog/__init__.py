@@ -12,9 +12,9 @@ __version__ = "0.1.0"
 MANIFEST = {
     "name": "egglog",
     "api_version": 1,
-    "provides": "d810_egglog.runtime",
-    "rules": ("d810_egglog.rules.egglog_optimizer",),
-    "implements": {"mba-egraph": "EgglogOptimizer"},
+    "provides": "d810_egglog.plugin:PLUGIN",
+    "requires": ("d810.mba.residual-observation.v1",),
+    "implements": {"mba-egraph": "egglog-optimizer"},
 }
 
 __all__ = ["MANIFEST", "__version__"]

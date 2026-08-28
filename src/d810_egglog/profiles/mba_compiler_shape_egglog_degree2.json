@@ -1,7 +1,6 @@
 {
   "description": "Interactive-only degree-2 Egglog corpus experiment. It is an explicit non-default profile; the current root-only scheduler may safely abstain on composed roots.",
   "additional_configuration": {
-    "pipeline_v2_mode": "config-v2",
     "pipeline_v2": [
       {
         "pass_id": "mba-egraph",
@@ -28,7 +27,5 @@
         }
       }
     ]
-  },
-  "ins_rules": [],
-  "blk_rules": []
+  }
 }

@@ -7,9 +7,14 @@ import pytest
 ida_hexrays = pytest.importorskip("ida_hexrays")
 pytest.importorskip("egglog")
 
-from d810.backends import registry  # noqa: E402
+from d810.backends import _host_capability_registry, registry  # noqa: E402
 from d810.core.plugins import BackendStatus  # noqa: E402
-from d810.mba.extension_api import compiled_rules_for_families  # noqa: E402
+from d810.mba.extension_api import (  # noqa: E402
+    MbaResidualObservationSink,
+    MbaResidualReceipt,
+    MbaResidualRecord,
+    compiled_rules_for_families,
+)
 from d810_egglog.rules.egglog_optimizer import EgglogOptimizer  # noqa: E402
 from tests.system.e2e.test_domain_lifted_semantic_simplification import (  # noqa: E402
     _native_semantic_instruction,
@@ -23,19 +28,26 @@ def test_manifest_probe_activates_one_native_rule() -> None:
         InstructionOptimizationRule,
     )
 
-    backend_registry = registry()
-    candidate = backend_registry.require_unique_implementation(
-        "mba-egraph",
-        install_hint="d810-egglog",
-    )
-    assert candidate.backend_name == "egglog"
-    assert candidate.rule_name == "EgglogOptimizer"
-    assert candidate.rule_modules == ("d810_egglog.rules.egglog_optimizer",)
+    class _NoopSink:
+        def record(self, _observation: MbaResidualRecord) -> MbaResidualReceipt:
+            return MbaResidualReceipt("stored")
 
-    backend_registry.activate_implementation(candidate)
+    lease = _host_capability_registry().register(
+        "d810.mba.residual-observation.v1",
+        MbaResidualObservationSink,
+        _NoopSink(),
+        activation_binder=lambda _identity: _NoopSink(),
+    )
+    try:
+        backend_registry = registry()
+        activation = backend_registry.activate("egglog")
+        implementation = activation.create_implementation("egglog-optimizer")
+    finally:
+        lease.release()
 
     assert backend_registry.probe("egglog").status is BackendStatus.AVAILABLE
-    assert InstructionOptimizationRule.find("EgglogOptimizer") is not None
+    assert isinstance(implementation, InstructionOptimizationRule)
+    assert implementation.name == "EgglogOptimizer"
 
 
 def test_native_direct_catalogue_reduction_selects_strict_rule(copy_of_idb) -> None:

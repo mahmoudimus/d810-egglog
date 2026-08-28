@@ -154,7 +154,7 @@ class CanonicalMbaRuleCatalogue:
                 for match in report.matches
             )
             stop_reasons.append(report.stop_reason)
-            if report.stop_reason is AcMatchStopReason.COMPARISON_BUDGET:
+            if report.stop_reason.value == AcMatchStopReason.COMPARISON_BUDGET.value:
                 break
             for match in report.matches:
                 bindings = dict(match.bindings.terms)

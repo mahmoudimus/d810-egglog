@@ -1,7 +1,6 @@
 {
   "description": "Test-only MBA portfolio telemetry profile. Egglog's 3 ms budget is an explicit no-engine measurement lane, not an interactive optimization profile.",
   "additional_configuration": {
-    "pipeline_v2_mode": "config-v2",
     "pipeline_v2": [
       {
         "pass_id": "mba-simplify",
@@ -43,7 +42,5 @@
         }
       }
     ]
-  },
-  "ins_rules": [],
-  "blk_rules": []
+  }
 }

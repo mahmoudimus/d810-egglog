@@ -11,8 +11,10 @@
 backend-neutral `mba-egraph` pass.  Installing this distribution registers the
 `egglog` backend through the `d810.backends` entry-point group.
 
-The package contains the optimizer, its declared rule module, and test-only
-config-v2 profiles. The probe accepts the audited Egglog 13.2.0 runtime and
+The package contains the optimizer and test-only config-v2 profiles. Its
+manifest exposes the opaque `egglog-optimizer` implementation ID; the
+activated rule's runtime/statistics name remains `EgglogOptimizer`. The probe
+accepts the audited Egglog 13.2.0 runtime and
 reports an actionable reason when the optional runtime is absent or cannot be
 imported.
 
@@ -74,7 +76,7 @@ or use D810's convenience extra:
 Installation registers the `egglog` backend in D810's `d810.backends`
 entry-point group. Core discovers the declaration without importing the
 runtime; when a project selects `mba-egraph`, D810 probes Egglog first and
-then loads the declared `EgglogOptimizer` rule. If the provider is absent or
+then activates the declared `egglog-optimizer` implementation. If the provider is absent or
 unavailable, selection fails with an actionable install/probe error.
 
 ### Verify the installation

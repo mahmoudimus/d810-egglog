@@ -138,7 +138,7 @@ def main() -> int:
     # backend without importing runtime.py and loading Egglog.
     if not isinstance(manifest["provides"], str):
         return _fail(f"manifest provides must stay a string: {manifest}")
-    if manifest.get("implements") != {"mba-egraph": "EgglogOptimizer"}:
+    if manifest.get("implements") != {"mba-egraph": "egglog-optimizer"}:
         return _fail(f"manifest does not implement mba-egraph: {manifest}")
 
     for subpackage in ("profiles", "baselines"):

@@ -14,7 +14,9 @@ from d810_egglog.rules.egglog_optimizer import EgglogOptimizer  # noqa: E402
 def test_destination_optimizer_imports_and_registers_in_ida_runtime() -> None:
     optimizer = EgglogOptimizer()
 
-    assert MANIFEST["rules"] == ("d810_egglog.rules.egglog_optimizer",)
-    assert MANIFEST["implements"] == {"mba-egraph": "EgglogOptimizer"}
+    assert "rules" not in MANIFEST
+    assert MANIFEST["provides"] == "d810_egglog.plugin:PLUGIN"
+    assert MANIFEST["requires"] == ("d810.mba.residual-observation.v1",)
+    assert MANIFEST["implements"] == {"mba-egraph": "egglog-optimizer"}
     assert isinstance(optimizer, PeepholeSimplificationRule)
     assert optimizer.maturities == [ida_hexrays.MMAT_GLBOPT2]

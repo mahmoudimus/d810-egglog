@@ -526,7 +526,7 @@ def _canonical_rule_applications(
         report, (CanonicalMbaRuleCatalogueReport, StructuralRuleCatalogueReport)
     ):
         if isinstance(report, CanonicalMbaRuleCatalogueReport) and (
-            report.stop_reason is AcMatchStopReason.COMPARISON_BUDGET
+            report.stop_reason.value == AcMatchStopReason.COMPARISON_BUDGET.value
         ):
             raise CanonicalPatternComparisonBudgetExceeded(
                 "canonical matcher comparison budget exhausted"

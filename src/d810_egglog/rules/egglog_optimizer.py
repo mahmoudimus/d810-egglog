@@ -14,6 +14,8 @@ import logging
 import time
 from dataclasses import dataclass, replace
 from types import MappingProxyType
+from typing import get_type_hints
+from uuid import uuid4
 
 from d810.backends.mba.extension_host import native_mba_host_services
 from d810.mba.extension_api import (
@@ -26,6 +28,7 @@ from d810.mba.extension_api import (
     EMPTY_MBA_STAGE_TIMINGS,
     MbaProviderOutcome,
     MbaStageTimer,
+    PendingMbaProviderObservation,
     ProviderOutcomeHistory,
     ProviderOutcomeStatus,
     TypedBvTerm,
@@ -36,6 +39,7 @@ from d810.mba.extension_api import (
     profile_to_dict,
     prove_typed_term_equivalence,
     term_cost,
+    term_fingerprint,
 )
 from d810_egglog import saturation as egglog_saturation
 from d810_egglog.composite_rewrite import (
@@ -63,6 +67,11 @@ from d810_egglog.statistics import SUPPORTED_EGGLOG_VERSION
 from d810.optimizers.microcode.instructions.peephole.handler import (
     PeepholeSimplificationRule,
 )
+
+
+# The provider enum is part of the public outcome DTO's annotation. Resolve it
+# through that DTO so this extension keeps its approved direct D810 boundary.
+MbaProviderKind = get_type_hints(MbaProviderOutcome)["provider"]
 
 logger = logging.getLogger(__name__)
 
@@ -166,7 +175,7 @@ def _unwrap_runtime_ast(ast: object) -> object | None:
     return None
 
 
-def specialize(rule, ast, *, destination_size: int):
+def specialize(rule, ast, *, destination_size: int, host=None):
     """Materialize one admitted typed-term application through the host.
 
     Bounded saturation owns the live saturation-round budget; this direct path
@@ -177,7 +186,8 @@ def specialize(rule, ast, *, destination_size: int):
         candidate_ast = _unwrap_runtime_ast(ast)
         if candidate_ast is None:
             return None
-        candidate = native_mba_host_services().capture_ast(
+        host = native_mba_host_services() if host is None else host
+        candidate = host.capture_ast(
             candidate_ast,
             destination_size=int(destination_size),
         )
@@ -190,7 +200,7 @@ def specialize(rule, ast, *, destination_size: int):
             match_report,
             (CanonicalMbaRuleCatalogueReport, StructuralRuleCatalogueReport),
         ):
-            if match_report.stop_reason is AcMatchStopReason.COMPARISON_BUDGET:
+            if match_report.stop_reason.value == AcMatchStopReason.COMPARISON_BUDGET.value:
                 return None
             applications = match_report.applications
         else:
@@ -208,7 +218,7 @@ def specialize(rule, ast, *, destination_size: int):
                 raw_match_report,
                 (CanonicalMbaRuleCatalogueReport, StructuralRuleCatalogueReport),
             ):
-                if raw_match_report.stop_reason is AcMatchStopReason.COMPARISON_BUDGET:
+                if raw_match_report.stop_reason.value == AcMatchStopReason.COMPARISON_BUDGET.value:
                     return None
                 applications = raw_match_report.applications
             else:
@@ -219,7 +229,7 @@ def specialize(rule, ast, *, destination_size: int):
         for _matched_rule, replacement_term, _declaration_index in applications:
             if term_cost(replacement_term) >= term_cost(candidate.term):
                 continue
-            replacement_ast = native_mba_host_services().rebuild_ast(
+            replacement_ast = host.rebuild_ast(
                 candidate,
                 replacement_term,
             )
@@ -254,9 +264,10 @@ class EgglogOptimizer(PeepholeSimplificationRule):
     CATEGORY = "MBA Solving"
     PORTFOLIO_TIER = "residual"
 
-    def __init__(self) -> None:
+    def __init__(self, *, host=None) -> None:
         super().__init__()
-        self._host = native_mba_host_services()
+        self._host = native_mba_host_services() if host is None else host
+        self._mba_host_bound = False
         # Keep the original handler default (MMAT_GLBOPT2) behind the host
         # adapter.  A configuration may override it later, but omitted config
         # must retain the production maturity gate.
@@ -305,15 +316,66 @@ class EgglogOptimizer(PeepholeSimplificationRule):
         self.collect_stage_timings = False
         self.last_stage_timings = EMPTY_MBA_STAGE_TIMINGS
         self._stage_timer: MbaStageTimer | None = None
+        self._pending_provider_observation: PendingMbaProviderObservation | None = None
+
+    def bind_mba_host(self, host: object) -> None:
+        """Bind the activation-owned native host exactly once."""
+
+        if host is None:
+            raise TypeError("host must not be None")
+        if self._host is not None and getattr(self, "_mba_host_bound", False):
+            raise RuntimeError("MBA host is already bound")
+        self._host = host
+        self._mba_host_bound = True
+
+    def close(self) -> None:
+        """Release transient provider state while retaining durable IDB data."""
+
+        self._pending_provider_observation = None
+        self._pending_composite_rewrite = None
+        self._composite_cache = None
+        self._replay_semantics = None
+        self.last_extraction_receipt = None
+        self.last_rule_family = None
+        self.last_rule_provenance = None
+        self.last_derivation_trace = None
 
     def _begin_provider_attempt(self) -> None:
         """Start one observable attempt, independent of whether it mutates."""
 
         self._attempt_outcome_index = None
         self._last_provider_outcome = None
+        self._pending_provider_observation = None
         self._pending_composite_rewrite = None
         self._cache_lookup_context = ("disabled", None, 0.0, None)
         self._replay_fallback_reason = None
+
+    def _create_pending_provider_observation(self, candidate) -> None:
+        """Retain one portable candidate until the outer owner decides."""
+
+        source_term = (
+            candidate.raw_term if candidate.raw_term is not None else candidate.term
+        )
+        candidate_cost = term_cost(candidate.term)
+        self._pending_provider_observation = PendingMbaProviderObservation(
+            attempt_uuid=str(uuid4()),
+            raw_term=source_term,
+            canonical_term=candidate.term,
+            outcome=MbaProviderOutcome(
+                provider=MbaProviderKind.EGRAPH,
+                status=ProviderOutcomeStatus.UNCHANGED,
+                fingerprint=term_fingerprint(candidate.term),
+                input_cost=candidate_cost,
+            ),
+            candidate_cost=candidate_cost,
+        )
+
+    def pending_provider_observation(self) -> PendingMbaProviderObservation | None:
+        """Return and clear the current attempt for D810's outer finalizer."""
+
+        pending = self._pending_provider_observation
+        self._pending_provider_observation = None
+        return pending
 
     def _provider_outcome_capture_enabled(self) -> bool:
         return self._provider_outcome_capture_depth > 0
@@ -996,7 +1058,7 @@ class EgglogOptimizer(PeepholeSimplificationRule):
             self._record_extraction_receipt(
                 replace(
                     extraction.receipt,
-                    skip_reason=EgraphSkipReason.NON_MBA_CANDIDATE,
+                    skip_reason=EgraphSkipReason.LOWERING_FAILED,
                 )
             )
             return None
@@ -1229,6 +1291,7 @@ class EgglogOptimizer(PeepholeSimplificationRule):
                     extraction_receipt_for_profile(profile, candidate_skip_reason)
                 )
                 return None
+            self._create_pending_provider_observation(candidate)
             self._ensure_catalogue_configured()
             matcher_started = (
                 time.perf_counter() if self.collect_stage_timings else None
@@ -1250,7 +1313,7 @@ class EgglogOptimizer(PeepholeSimplificationRule):
                 match_result,
                 (CanonicalMbaRuleCatalogueReport, StructuralRuleCatalogueReport),
             ):
-                if match_result.stop_reason is AcMatchStopReason.COMPARISON_BUDGET:
+                if match_result.stop_reason.value == AcMatchStopReason.COMPARISON_BUDGET.value:
                     self._record_extraction_receipt(
                         extraction_receipt_for_profile(
                             profile,
@@ -1384,6 +1447,9 @@ class EgglogOptimizer(PeepholeSimplificationRule):
         finally:
             self._finish_stage("egglog_extraction")
         if extraction is None:
+            self._record_extraction_receipt(
+                extraction_receipt_for_profile(profile, EgraphSkipReason.INTERNAL_ERROR)
+            )
             return None
         extraction = replace(
             extraction,
@@ -1487,6 +1553,19 @@ class EgglogOptimizer(PeepholeSimplificationRule):
             )
         self.last_extraction_receipt = receipt
         outcome = egraph_receipt_to_outcome(receipt)
+        pending = self._pending_provider_observation
+        if pending is not None:
+            # Receipt conversion is telemetry; the pending object is the
+            # publication identity owned by the outer D810 finalizer.
+            outcome = replace(
+                outcome,
+                input_cost=pending.outcome.input_cost,
+            )
+            self._pending_provider_observation = replace(
+                pending,
+                outcome=outcome,
+                replacement_cost=outcome.output_cost,
+            )
         self._last_provider_outcome = outcome
         if self._provider_outcome_history_enabled():
             if self._attempt_outcome_index is None:
@@ -1543,7 +1622,7 @@ class EgglogOptimizer(PeepholeSimplificationRule):
         outcome = self._last_provider_outcome
         if outcome is None:
             return
-        if outcome.status is not ProviderOutcomeStatus.IMPROVED:
+        if outcome.status.value != ProviderOutcomeStatus.IMPROVED.value:
             return
         metadata = dict(outcome.metadata or {})
         metadata["mutation_outcome"] = "accepted" if accepted else "rejected"
@@ -1560,6 +1639,13 @@ class EgglogOptimizer(PeepholeSimplificationRule):
             metadata=metadata,
         )
         self._last_provider_outcome = finalized
+        pending = self._pending_provider_observation
+        if pending is not None:
+            self._pending_provider_observation = replace(
+                pending,
+                outcome=finalized,
+                replacement_cost=finalized.output_cost,
+            )
         if self._attempt_outcome_index is not None:
             self.provider_outcome_history.replace(
                 self._attempt_outcome_index,
@@ -1784,6 +1870,7 @@ class EgglogOptimizer(PeepholeSimplificationRule):
                 rule,
                 ast,
                 destination_size=int(destination_size),
+                host=self._host,
             )
             if specialization is None:
                 continue

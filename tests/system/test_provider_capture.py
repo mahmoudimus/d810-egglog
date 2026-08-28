@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import replace
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -29,7 +32,33 @@ def _release_native_hexrays_state():
 
 
 from d810.mba.extension_api import compiled_rules_for_families  # noqa: E402
-from d810.mba.provider_outcome import ProviderOutcomeStatus  # noqa: E402
+from d810.mba.extension_api import (  # noqa: E402
+    MbaResidualObservationSink,
+    PendingMbaProviderObservation,
+)
+from d810.mba.provider_outcome import (  # noqa: E402
+    MbaProviderOutcome,
+    ProviderOutcomeStatus,
+)
+from d810.mba.provider_routing import MbaProviderKind  # noqa: E402
+from d810.mba.semantic_canonicalization import canonicalize_mba_term  # noqa: E402
+from d810.mba.typed_term import TypedBvTerm, term_fingerprint  # noqa: E402
+from d810.core.function_execution_identity import (  # noqa: E402
+    FunctionExecutionIdentity,
+    MbaObservationContext,
+)
+from d810.core.plugins import PluginIdentity, PluginRuleServices  # noqa: E402
+from d810.mba.discovery_store import MbaDiscoveryStore  # noqa: E402
+from d810.mba.discovery_models import ResidualGroupState  # noqa: E402
+from d810.mba.residual_observation_sink import (  # noqa: E402
+    SqliteMbaResidualObservationSink,
+)
+from d810.optimizers.microcode.instructions.peephole.handler import (  # noqa: E402
+    PeepholeOptimizer,
+    PeepholeSimplificationRule,
+)
+from d810.hexrays.hooks.optinsn_adapter import InstructionOptimizerManager  # noqa: E402
+from d810.hexrays.hooks import optinsn_adapter  # noqa: E402
 from d810_egglog.composite_rewrite import EgglogCompositeRewrite  # noqa: E402
 from d810_egglog.rules.egglog_optimizer import EgglogOptimizer  # noqa: E402
 from d810_egglog.saturation import (  # noqa: E402
@@ -76,6 +105,118 @@ def _interactive_instruction(*, historical: bool = False):
         historical=historical,
         destination_size=1,
     )
+
+
+def _publication_pending() -> PendingMbaProviderObservation:
+    raw = TypedBvTerm(
+        "xor",
+        32,
+        children=(TypedBvTerm(None, 32, value=1), TypedBvTerm(None, 32, value=2)),
+    )
+    canonical = canonicalize_mba_term(raw).canonical_term
+    return PendingMbaProviderObservation(
+        attempt_uuid=str(uuid4()),
+        raw_term=raw,
+        canonical_term=canonical,
+        outcome=MbaProviderOutcome(
+            provider=MbaProviderKind.EGRAPH,
+            status=ProviderOutcomeStatus.UNCHANGED,
+            fingerprint=term_fingerprint(canonical),
+            input_cost=(2, 3),
+        ),
+        candidate_cost=(2, 3),
+    )
+
+
+class _SinkHost:
+    def __init__(self, sink):
+        self.sink = sink
+
+    def require(self, capability):
+        assert capability is MbaResidualObservationSink
+        return self.sink
+
+
+class _TerminalProvider(PeepholeSimplificationRule):
+    NAME = "Task10TerminalProvider"
+    maturities = []
+
+    def __init__(self, pending):
+        super().__init__()
+        self.pending = pending
+
+    def check_and_replace(self, _blk, _ins):
+        return None
+
+    def pending_provider_observation(self):
+        pending, self.pending = self.pending, None
+        return pending
+
+
+def test_real_instruction_manager_publishes_terminal_provider_once(monkeypatch):
+    """The public InstructionOptimizerManager owns the one publication drain."""
+
+    store = MbaDiscoveryStore(":memory:")
+    sink = SqliteMbaResidualObservationSink(store)
+    rule = _TerminalProvider(_publication_pending())
+    rule.bind_plugin_services(
+        PluginRuleServices(
+            PluginIdentity("egglog", "d810-egglog", "0.1.0", "task10"),
+            _SinkHost(sink),
+        )
+    )
+    optimizer = PeepholeOptimizer([ida_hexrays.MMAT_PREOPTIMIZED], stats=None)
+    optimizer.add_rule(rule)
+    manager = InstructionOptimizerManager.__new__(InstructionOptimizerManager)
+    manager.current_maturity = ida_hexrays.MMAT_PREOPTIMIZED
+    manager._active_optimizers = [optimizer]
+    manager._last_optimizer_tried = None
+    manager._rewrite_seen = defaultdict(set)
+    manager._cycle_quarantined_rule_names = defaultdict(set)
+    manager._scheduled_implementation_names = frozenset()
+    manager._resolve_active_instruction_rule_names = lambda _blk: None
+    manager._residual_admission_cache_key = None
+    manager._residual_admission_cache_value = False
+    manager._has_active_fast_mba_provider = lambda **_kwargs: False
+    manager.analyzer = SimpleNamespace(analyze=lambda _blk, _ins: None)
+    manager.stats = None
+    manager.generate_z3_code = False
+    identity = FunctionExecutionIdentity(
+        input_identity="idb-local:12345678-1234-5678-1234-567812345678",
+        input_identity_provenance="current_idb",
+        external_evidence_allowed=False,
+        database_uuid="12345678-1234-5678-1234-567812345678",
+        database_identity="task10-runtime-idb",
+        function_ea=0x401000,
+        function_rva=0x1000,
+        function_fingerprint="task10-function",
+        decompilation_session_id="12345678-1234-5678-1234-567812345679",
+        top_level_epoch=1,
+        maturity="ir.canonical",
+        evidence_generation=1,
+    )
+    context = MbaObservationContext(
+        function_identity=identity,
+        plugin_identity=PluginIdentity("egglog", "d810-egglog", "0.1.0", "task10"),
+        instruction_ea=0x401002,
+        block_serial=7,
+        block_ea=0x401000,
+    )
+    manager._observation_context_for_rule = lambda *_args, **_kwargs: context
+    manager._set_residual_admission = lambda *_args, **_kwargs: None
+    monkeypatch.setattr(optinsn_adapter, "check_ins_mop_size_are_ok", lambda _x: True)
+    blk = SimpleNamespace(
+        mba=SimpleNamespace(maturity=ida_hexrays.MMAT_PREOPTIMIZED, entry_ea=0x401000),
+        serial=7,
+    )
+    ins = SimpleNamespace(opcode=ida_hexrays.m_mov, ea=0x401002)
+
+    assert manager.optimize(blk, ins) is False
+    assert manager.optimize(blk, ins) is False
+    status = dict(store.status_counts().group_counts)
+    assert status[ResidualGroupState.OBSERVED] == 1
+    assert rule.pending is None
+    store.close()
 
 
 def test_native_budget_receipt_and_interactive_extraction(monkeypatch, copy_of_idb):

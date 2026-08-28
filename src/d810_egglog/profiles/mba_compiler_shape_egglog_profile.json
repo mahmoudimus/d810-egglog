@@ -1,7 +1,6 @@
 {
   "description": "Test-only real-IDB corpus for paired native POD matcher profiling; production retains the 3 ms telemetry-only budget.",
   "additional_configuration": {
-    "pipeline_v2_mode": "config-v2",
     "pipeline_v2": [
       {
         "pass_id": "mba-egraph",
@@ -22,7 +21,5 @@
         }
       }
     ]
-  },
-  "ins_rules": [],
-  "blk_rules": []
+  }
 }

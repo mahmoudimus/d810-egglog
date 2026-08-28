@@ -359,12 +359,13 @@ def test_live_handler_xor_root_never_specializes_unrelated_root_buckets(monkeypa
     attempted_roots = []
     real_specialize = specialize
 
-    def observe(rule, ast, *, destination_size):
+    def observe(rule, ast, *, destination_size, host):
         attempted_roots.append(rule.pattern.operation)
         return real_specialize(
             rule,
             ast,
             destination_size=destination_size,
+            host=host,
         )
 
     monkeypatch.setattr(

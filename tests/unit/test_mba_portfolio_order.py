@@ -8,7 +8,9 @@ from pathlib import Path
 from d810.core.config import ProjectConfiguration
 from d810.core.plugins import PassImplementationCandidate
 from d810.passes.mba_simplify import mba_simplify_pass_registry
-from d810.passes.pipeline_v2_hook_bridge import pipeline_v2_hook_activation
+from d810.passes.config_v2_hook_runtime import (
+    compile_config_v2_hook_schedule as pipeline_v2_hook_activation,
+)
 
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -32,16 +34,24 @@ def _project(path: Path = _CONFIG) -> ProjectConfiguration:
     )
 
 
-def _patch_egraph_extension(monkeypatch, rule_name: str = "EgglogOptimizer") -> None:
+def _patch_egraph_extension(monkeypatch, rule_name: str = "egglog-optimizer") -> None:
     candidate = PassImplementationCandidate(
         pass_id="mba-egraph",
         backend_name="egglog",
         backend_origin="test-extension",
-        rule_modules=("test_extension.rule",),
+        rule_modules=(),
         rule_name=rule_name,
     )
 
     class _Registry:
+        def implementation_for(self, pass_id):
+            assert str(pass_id) == "mba-solve"
+            return None
+
+        def implementation_candidates_for(self, pass_id):
+            assert str(pass_id) == "mba-egraph"
+            return (candidate,)
+
         def require_unique_implementation(self, pass_id, *, install_hint):
             assert str(pass_id) == "mba-egraph"
             assert install_hint == "d810-egglog"
@@ -78,7 +88,7 @@ def test_hook_activation_keeps_chain_before_catalogue_before_egglog(
     assert activation.configured_pass_ids == ("mba-simplify", "mba-egraph")
     implementation_names = tuple(rule.name for rule in activation.instruction_rules)
     assert implementation_names[: len(_CHAIN_IMPLEMENTATIONS)] == _CHAIN_IMPLEMENTATIONS
-    assert implementation_names[-1] == "EgglogOptimizer"
+    assert implementation_names[-1] == "egglog-optimizer"
     assert all(
         name not in _CHAIN_IMPLEMENTATIONS
         for name in implementation_names[len(_CHAIN_IMPLEMENTATIONS) : -1]
@@ -92,7 +102,7 @@ def test_portfolio_spike_loads_without_a_solver_extension(monkeypatch) -> None:
     _patch_egraph_extension(monkeypatch)
     activation = pipeline_v2_hook_activation(_project())
 
-    assert activation.enabled is True
+    assert activation.configured_pass_ids == ("mba-simplify", "mba-egraph")
     assert all(rule.name != "CobraSolveRule" for rule in activation.instruction_rules)
 
 
