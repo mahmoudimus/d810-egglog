@@ -41,6 +41,16 @@ from tests.system.e2e.egglog_native_profile import (  # noqa: E402
 
 
 _CLOSED_FAMILIES = ("add", "and", "bnot", "mul", "neg", "or", "sub", "xor")
+_CERTIFIED_RULE_FAMILY_COUNTS = {
+    "add": 13,
+    "and": 18,
+    "bnot": 20,
+    "mul": 2,
+    "neg": 8,
+    "or": 21,
+    "sub": 11,
+    "xor": 24,
+}
 _BASELINE_PATH = Path(
     files("d810_egglog.baselines").joinpath(
         "egglog_mba_performance_baseline.json"
@@ -650,9 +660,14 @@ def test_corpus_receipt_reports_quantiles_and_rejects_100x_regression(
     assert baseline_stage_profiles["egglog_version"] == report["egglog_version"]
     assert baseline_stage_profile["cython_enabled"] is report["cython_enabled"]
 
-    # cfg-recon-mainline admits the certified Hodur complement-mask rule in
-    # addition to the Phase 3 catalogue baseline.
+    # Pin the current certified API-1 inventory semantically.  The previous
+    # 112-rule assertion drifted to 116 with four Eid rules, then to 117 when
+    # repeated-term OR identity 3706f12d1 was added; this distribution makes
+    # that provenance explicit without claiming a runtime-specific rule source.
     assert len(compiled_rules) == 117
+    assert Counter(rule.family for rule in compiled_rules) == Counter(
+        _CERTIFIED_RULE_FAMILY_COUNTS
+    )
     assert extraction_handler.max_degree == 1
     assert extraction_handler.time_budget_ms == 3
     assert stage_handler.time_budget_ms == 1000

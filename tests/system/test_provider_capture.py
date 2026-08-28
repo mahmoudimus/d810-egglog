@@ -34,6 +34,7 @@ def _release_native_hexrays_state():
 from d810.mba.extension_api import compiled_rules_for_families  # noqa: E402
 from d810.mba.extension_api import (  # noqa: E402
     MbaResidualObservationSink,
+    NativeMbaReconstruction,
     NativeMbaCandidate,
     PendingMbaProviderObservation,
     profile_typed_term,
@@ -139,6 +140,16 @@ class _SinkHost:
         return self.sink
 
 
+class _RecordingSink:
+    def __init__(self, sink):
+        self.sink = sink
+        self.records = []
+
+    def record(self, observation):
+        self.records.append(observation)
+        return self.sink.record(observation)
+
+
 class _TerminalProvider(PeepholeSimplificationRule):
     NAME = "Task10TerminalProvider"
     maturities = []
@@ -156,8 +167,9 @@ class _TerminalProvider(PeepholeSimplificationRule):
 
 
 class _PreparedCandidateHost:
-    def __init__(self, candidate):
+    def __init__(self, candidate, replacement_instruction=None):
         self.candidate = candidate
+        self.replacement_instruction = replacement_instruction
 
     def maturities_for_names(self, _names):
         return (ida_hexrays.MMAT_PREOPTIMIZED,)
@@ -168,12 +180,138 @@ class _PreparedCandidateHost:
     def prepare_cross_block(self, candidate, **_kwargs):
         return candidate
 
+    def rebuild(self, _candidate, _replacement_term):
+        return NativeMbaReconstruction(
+            replacement_ast=object(),
+            replacement_instruction=self.replacement_instruction,
+        )
+
+    def prove(self, _candidate, _reconstruction, **_kwargs):
+        return True
+
+
+class _ManagerInstruction:
+    def __init__(self, *, marker=0):
+        self.opcode = ida_hexrays.m_add
+        self.ea = 0x401002
+        self.d = SimpleNamespace(size=4)
+        self.marker = marker
+
+    def swap(self, other):
+        self.marker = other.marker
+
+    def _print(self):
+        return f"manager-instruction-{self.marker}"
+
+
+def _manager_context():
+    identity = FunctionExecutionIdentity(
+        input_identity="idb-local:12345678-1234-5678-1234-567812345678",
+        input_identity_provenance="current_idb",
+        external_evidence_allowed=False,
+        database_uuid="12345678-1234-5678-1234-567812345678",
+        database_identity="task10-real-egglog-idb",
+        function_ea=0x401000,
+        function_rva=0x1000,
+        function_fingerprint="task10-real-egglog-function",
+        decompilation_session_id="12345678-1234-5678-1234-567812345679",
+        top_level_epoch=1,
+        maturity="ir.canonical",
+        evidence_generation=1,
+    )
+    return MbaObservationContext(
+        function_identity=identity,
+        plugin_identity=PluginIdentity("egglog", "d810-egglog", "0.1.0", "task10"),
+        instruction_ea=0x401002,
+        block_serial=7,
+        block_ea=0x401000,
+    )
+
+
+def _real_manager(rule, context):
+    optimizer = PeepholeOptimizer([ida_hexrays.MMAT_PREOPTIMIZED], stats=None)
+    assert optimizer.add_rule(rule)
+    manager = InstructionOptimizerManager.__new__(InstructionOptimizerManager)
+    manager.current_maturity = ida_hexrays.MMAT_PREOPTIMIZED
+    manager._active_optimizers = [optimizer]
+    manager._last_optimizer_tried = None
+    manager._rewrite_seen = defaultdict(set)
+    manager._cycle_quarantined_rule_names = defaultdict(set)
+    manager._scheduled_implementation_names = frozenset()
+    manager._resolve_active_instruction_rule_names = lambda _blk: None
+    manager._residual_admission_cache_key = None
+    manager._residual_admission_cache_value = False
+    manager._has_active_fast_mba_provider = lambda **_kwargs: False
+    manager.analyzer = SimpleNamespace(analyze=lambda _blk, _ins: None)
+    manager.stats = None
+    manager.generate_z3_code = False
+    manager._observation_context_for_rule = lambda *_args, **_kwargs: context
+    manager._set_residual_admission = lambda *_args, **_kwargs: None
+    return manager
+
+
+def _improved_candidate():
+    leaf_x = TypedBvTerm(None, 32, leaf_key=("register", "x"))
+    leaf_y = TypedBvTerm(None, 32, leaf_key=("register", "y"))
+    raw_term = TypedBvTerm(
+        "add",
+        32,
+        children=(
+            TypedBvTerm("xor", 32, children=(leaf_x, leaf_y)),
+            TypedBvTerm(
+                "mul",
+                32,
+                children=(
+                    TypedBvTerm(None, 32, value=2),
+                    TypedBvTerm("and", 32, children=(leaf_x, leaf_y)),
+                ),
+            ),
+        ),
+    )
+    term = canonicalize_mba_term(raw_term).canonical_term
+    return NativeMbaCandidate(
+        destination_size=4,
+        term=term,
+        raw_term=raw_term,
+        profile=profile_typed_term(raw_term),
+        native_context=object(),
+    )
+
+
+def _real_improved_manager(sink, replacement_instruction):
+    candidate = _improved_candidate()
+    host = _PreparedCandidateHost(candidate, replacement_instruction)
+    rule = EgglogOptimizer(host=host)
+    rule.configure(
+        {
+            "families": ["add"],
+            "max_leaves": 2,
+            "max_operator_nodes": 16,
+            "max_degree": 1,
+            "saturation_rounds": 1,
+            "max_eclasses": 128,
+            "max_enodes": 256,
+            "max_rule_firings": 32,
+            "time_budget_ms": 1000,
+            "require_proof": True,
+        }
+    )
+    rule._direct_native_application = lambda **_kwargs: None
+    rule.begin_provider_outcome_capture()
+    rule.bind_plugin_services(
+        PluginRuleServices(
+            PluginIdentity("egglog", "d810-egglog", "0.1.0", "task10"),
+            _SinkHost(sink),
+        )
+    )
+    return _real_manager(rule, _manager_context()), rule
+
 
 def test_real_egglog_provider_publishes_candidate_budget_once(monkeypatch):
     """A valid prepared Egglog candidate survives admission-budget refusal."""
 
     store = MbaDiscoveryStore(":memory:")
-    sink = SqliteMbaResidualObservationSink(store)
+    sink = _RecordingSink(SqliteMbaResidualObservationSink(store))
     leaf_x = TypedBvTerm(None, 32, leaf_key=("register", "x"))
     leaf_y = TypedBvTerm(None, 32, leaf_key=("register", "y"))
     term = TypedBvTerm("add", 32, children=(leaf_x, leaf_y))
@@ -255,6 +393,78 @@ def test_real_egglog_provider_publishes_candidate_budget_once(monkeypatch):
     assert manager.optimize(blk, ins) is False
     status = dict(store.status_counts().group_counts)
     assert status[ResidualGroupState.OBSERVED] == 1
+    assert len(sink.records) == 2
+    assert len({observation.attempt_uuid for observation in sink.records}) == 2
+    for observation in sink.records:
+        assert observation.raw_term == term
+        assert observation.canonical_term == term
+        assert observation.outcome.provider is MbaProviderKind.EGRAPH
+        assert observation.context.plugin_identity.name == "egglog"
+        assert observation.outcome.status is ProviderOutcomeStatus.OVER_BUDGET
+        assert observation.candidate_cost == (1, 3)
+        assert observation.outcome.input_cost == observation.candidate_cost
+    assert rule.pending_provider_observation() is None
+    store.close()
+
+
+def test_real_egglog_manager_acceptance_is_not_published_as_residual(monkeypatch):
+    """A real improved Egglog result is consumed by the outer acceptance hook."""
+
+    store = MbaDiscoveryStore(":memory:")
+    sink = _RecordingSink(SqliteMbaResidualObservationSink(store))
+    replacement = _ManagerInstruction(marker=1)
+    manager, rule = _real_improved_manager(sink, replacement)
+    monkeypatch.setattr(optinsn_adapter, "check_ins_mop_size_are_ok", lambda _x: True)
+    monkeypatch.setattr(optinsn_adapter, "count_minsn_nodes", lambda _x: 1)
+    monkeypatch.setattr(
+        optinsn_adapter,
+        "hash_minsn",
+        lambda instruction, _func_ea: instruction.marker,
+    )
+    block = SimpleNamespace(
+        mba=SimpleNamespace(maturity=ida_hexrays.MMAT_PREOPTIMIZED, entry_ea=0x401000),
+        serial=7,
+    )
+    instruction = _ManagerInstruction()
+
+    assert manager.optimize(block, instruction) is True
+    assert sink.records == []
+    assert rule.provider_outcomes()[-1].status is ProviderOutcomeStatus.APPLIED
+    store.close()
+
+
+def test_real_egglog_manager_veto_publishes_one_improved_residual(monkeypatch):
+    """An outer bloat veto publishes the real improved candidate exactly once."""
+
+    store = MbaDiscoveryStore(":memory:")
+    sink = _RecordingSink(SqliteMbaResidualObservationSink(store))
+    replacement = _ManagerInstruction(marker=1)
+    manager, rule = _real_improved_manager(sink, replacement)
+    monkeypatch.setattr(optinsn_adapter, "check_ins_mop_size_are_ok", lambda _x: True)
+    monkeypatch.setattr(
+        optinsn_adapter,
+        "count_minsn_nodes",
+        lambda instruction: 1 if instruction.marker == 0 else 3,
+    )
+    monkeypatch.setattr(
+        optinsn_adapter,
+        "hash_minsn",
+        lambda instruction, _func_ea: instruction.marker,
+    )
+    block = SimpleNamespace(
+        mba=SimpleNamespace(maturity=ida_hexrays.MMAT_PREOPTIMIZED, entry_ea=0x401000),
+        serial=7,
+    )
+    instruction = _ManagerInstruction()
+
+    assert manager.optimize(block, instruction) is False
+    assert len(sink.records) == 1
+    observation = sink.records[0]
+    assert observation.outcome.status is ProviderOutcomeStatus.IMPROVED
+    assert observation.outcome.refusal_reason == "expression_bloat"
+    assert observation.context.plugin_identity.name == "egglog"
+    assert observation.canonical_term == canonicalize_mba_term(observation.raw_term).canonical_term
+    assert observation.candidate_cost == observation.outcome.input_cost
     assert rule.pending_provider_observation() is None
     store.close()
 

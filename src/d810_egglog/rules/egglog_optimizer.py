@@ -1578,6 +1578,10 @@ class EgglogOptimizer(PeepholeSimplificationRule):
             )
         self.last_extraction_receipt = receipt
         outcome = egraph_receipt_to_outcome(receipt)
+        if getattr(receipt.skip_reason, "value", receipt.skip_reason) == "candidate_budget":
+            # The shared converter predates the candidate-admission reason;
+            # preserve the provider contract's budget terminal status here.
+            outcome = replace(outcome, status=ProviderOutcomeStatus.OVER_BUDGET)
         pending = self._pending_provider_observation
         if pending is not None:
             # Receipt conversion is telemetry; the pending object is the
