@@ -97,6 +97,97 @@ def test_plugin_rejects_unknown_ids_and_construction_after_idempotent_close(
         activation.create_implementation("egglog-optimizer")
 
 
+def test_plugin_binding_failure_cleans_unpublished_optimizer(monkeypatch) -> None:
+    from d810.core.plugins import PluginActivationContext, PluginIdentity
+    from d810_egglog import plugin
+
+    closed = []
+
+    class FailingOptimizer:
+        def bind_mba_host(self, _host):
+            raise RuntimeError("bind failed")
+
+        def close(self):
+            closed.append(self)
+
+    optimizer = FailingOptimizer()
+    monkeypatch.setattr(plugin, "native_mba_host_services", lambda: object())
+    monkeypatch.setattr(plugin, "_new_optimizer", lambda _host: optimizer)
+    host = type("Host", (), {"require": lambda self, _capability: object()})()
+    activation = plugin.PLUGIN.activate(
+        PluginActivationContext(
+            identity=PluginIdentity("egglog", None, None, "test"),
+            host=host,
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="bind failed"):
+        activation.create_implementation("egglog-optimizer")
+
+    assert closed == [optimizer]
+    assert activation._rules == []
+
+
+def test_plugin_binding_and_cleanup_failures_are_aggregated(monkeypatch) -> None:
+    from d810.core.plugins import PluginActivationContext, PluginIdentity
+    from d810_egglog import plugin
+
+    class FailingOptimizer:
+        def bind_mba_host(self, _host):
+            raise KeyboardInterrupt("bind failed")
+
+        def close(self):
+            raise SystemExit("cleanup failed")
+
+    monkeypatch.setattr(plugin, "native_mba_host_services", lambda: object())
+    monkeypatch.setattr(plugin, "_new_optimizer", lambda _host: FailingOptimizer())
+    host = type("Host", (), {"require": lambda self, _capability: object()})()
+    activation = plugin.PLUGIN.activate(
+        PluginActivationContext(
+            identity=PluginIdentity("egglog", None, None, "test"),
+            host=host,
+        )
+    )
+
+    with pytest.raises(BaseExceptionGroup) as raised:
+        activation.create_implementation("egglog-optimizer")
+
+    assert isinstance(raised.value.exceptions[0], KeyboardInterrupt)
+    assert isinstance(raised.value.exceptions[1], SystemExit)
+    assert activation._rules == []
+
+
+def test_plugin_binding_preserves_hostile_close_lookup(monkeypatch) -> None:
+    from d810.core.plugins import PluginActivationContext, PluginIdentity
+    from d810_egglog import plugin
+
+    class FailingOptimizer:
+        def __getattribute__(self, name):
+            if name == "close":
+                raise RuntimeError("close lookup failed")
+            return super().__getattribute__(name)
+
+        def bind_mba_host(self, _host):
+            raise KeyboardInterrupt("bind failed")
+
+    monkeypatch.setattr(plugin, "native_mba_host_services", lambda: object())
+    monkeypatch.setattr(plugin, "_new_optimizer", lambda _host: FailingOptimizer())
+    host = type("Host", (), {"require": lambda self, _capability: object()})()
+    activation = plugin.PLUGIN.activate(
+        PluginActivationContext(
+            identity=PluginIdentity("egglog", None, None, "test"),
+            host=host,
+        )
+    )
+
+    with pytest.raises(BaseExceptionGroup) as raised:
+        activation.create_implementation("egglog-optimizer")
+
+    assert isinstance(raised.value.exceptions[0], KeyboardInterrupt)
+    assert "close lookup failed" in str(raised.value.exceptions[1])
+    assert activation._rules == []
+
+
 def test_plugin_close_attempts_every_rule_and_clears_activation_state(monkeypatch) -> None:
     from d810.core.plugins import PluginActivationContext, PluginIdentity
     from d810_egglog import plugin
@@ -139,6 +230,228 @@ def test_plugin_close_attempts_every_rule_and_clears_activation_state(monkeypatc
     assert activation._context is None
     assert activation._host is None
     activation.close()
+
+
+def test_plugin_close_continues_after_hostile_close_lookup(monkeypatch) -> None:
+    from d810.core.plugins import PluginActivationContext, PluginIdentity
+    from d810_egglog import plugin
+
+    closed: list[str] = []
+
+    class FakeOptimizer:
+        def __init__(self, name):
+            self.name = name
+
+        def __getattribute__(self, name):
+            if name == "close" and object.__getattribute__(self, "name") == "first":
+                raise RuntimeError("first close lookup failed")
+            return super().__getattribute__(name)
+
+        def bind_mba_host(self, _host):
+            return None
+
+        def close(self):
+            closed.append(self.name)
+
+    names = iter(("first", "second"))
+    monkeypatch.setattr(plugin, "native_mba_host_services", lambda: object())
+    monkeypatch.setattr(plugin, "_new_optimizer", lambda _host: FakeOptimizer(next(names)))
+    host = type("Host", (), {"require": lambda self, _capability: object()})()
+    activation = plugin.PLUGIN.activate(
+        PluginActivationContext(
+            identity=PluginIdentity("egglog", None, None, "test"),
+            host=host,
+        )
+    )
+    activation.create_implementation("egglog-optimizer")
+    activation.create_implementation("egglog-optimizer")
+
+    with pytest.raises(BaseExceptionGroup, match="Egglog plugin close failed"):
+        activation.close()
+
+    assert closed == ["second"]
+    assert activation._rules == []
+
+
+def test_plugin_release_removes_only_the_exact_rule_and_cleans_it_up(monkeypatch) -> None:
+    from d810.core.plugins import PluginActivationContext, PluginIdentity
+    from d810_egglog import plugin
+
+    cleaned: list[str] = []
+
+    class FakeOptimizer:
+        def __init__(self, name):
+            self.name = name
+
+        def __eq__(self, _other):
+            return True
+
+        def bind_mba_host(self, _host):
+            return None
+
+        def close(self):
+            cleaned.append(self.name)
+
+    names = iter(("first", "second"))
+    monkeypatch.setattr(plugin, "native_mba_host_services", lambda: object())
+    monkeypatch.setattr(
+        plugin, "_new_optimizer", lambda _host: FakeOptimizer(next(names))
+    )
+
+    class Host:
+        def require(self, _capability):
+            return object()
+
+    activation = plugin.PLUGIN.activate(
+        PluginActivationContext(
+            identity=PluginIdentity("egglog", None, None, "test"),
+            host=Host(),
+        )
+    )
+    first = activation.create_implementation("egglog-optimizer")
+    second = activation.create_implementation("egglog-optimizer")
+
+    activation.release_implementation(second)
+
+    assert cleaned == ["second"]
+    assert len(activation._rules) == 1
+    assert activation._rules[0] is first
+
+
+def test_plugin_release_is_idempotent_for_owned_and_unknown_rules(monkeypatch) -> None:
+    from d810.core.plugins import PluginActivationContext, PluginIdentity
+    from d810_egglog import plugin
+
+    cleaned: list[object] = []
+
+    class FakeOptimizer:
+        def bind_mba_host(self, _host):
+            return None
+
+        def close(self):
+            cleaned.append(self)
+
+    monkeypatch.setattr(plugin, "native_mba_host_services", lambda: object())
+    monkeypatch.setattr(plugin, "_new_optimizer", lambda _host: FakeOptimizer())
+
+    class Host:
+        def require(self, _capability):
+            return object()
+
+    activation = plugin.PLUGIN.activate(
+        PluginActivationContext(
+            identity=PluginIdentity("egglog", None, None, "test"),
+            host=Host(),
+        )
+    )
+    rule = activation.create_implementation("egglog-optimizer")
+    unknown = FakeOptimizer()
+
+    activation.release_implementation(rule)
+    activation.release_implementation(rule)
+    activation.release_implementation(unknown)
+
+    assert cleaned == [rule]
+    assert activation._rules == []
+
+
+def test_plugin_release_failure_removes_rule_and_close_aggregates_remaining_failures(
+    monkeypatch,
+) -> None:
+    from d810.core.plugins import PluginActivationContext, PluginIdentity
+    from d810_egglog import plugin
+
+    cleaned: list[str] = []
+
+    class FakeOptimizer:
+        def __init__(self, name):
+            self.name = name
+
+        def bind_mba_host(self, _host):
+            return None
+
+        def close(self):
+            cleaned.append(self.name)
+            if self.name == "released":
+                raise KeyboardInterrupt("release failed")
+            if self.name == "remaining-one":
+                raise ValueError("first close failed")
+            raise RuntimeError("second close failed")
+
+    names = iter(("released", "remaining-one", "remaining-two"))
+    monkeypatch.setattr(plugin, "native_mba_host_services", lambda: object())
+    monkeypatch.setattr(
+        plugin, "_new_optimizer", lambda _host: FakeOptimizer(next(names))
+    )
+
+    class Host:
+        def require(self, _capability):
+            return object()
+
+    activation = plugin.PLUGIN.activate(
+        PluginActivationContext(
+            identity=PluginIdentity("egglog", None, None, "test"),
+            host=Host(),
+        )
+    )
+    released = activation.create_implementation("egglog-optimizer")
+    activation.create_implementation("egglog-optimizer")
+    activation.create_implementation("egglog-optimizer")
+
+    with pytest.raises(KeyboardInterrupt, match="release failed"):
+        activation.release_implementation(released)
+    assert [rule.name for rule in activation._rules] == [
+        "remaining-one",
+        "remaining-two",
+    ]
+
+    with pytest.raises(BaseExceptionGroup, match="Egglog plugin close failed") as exc_info:
+        activation.close()
+    assert cleaned == ["released", "remaining-one", "remaining-two"]
+    assert len(exc_info.value.exceptions) == 2
+    assert isinstance(exc_info.value.exceptions[0], ValueError)
+    assert isinstance(exc_info.value.exceptions[1], RuntimeError)
+
+
+def test_plugin_close_after_release_does_not_clean_released_rule_twice(monkeypatch) -> None:
+    from d810.core.plugins import PluginActivationContext, PluginIdentity
+    from d810_egglog import plugin
+
+    cleaned: list[str] = []
+
+    class FakeOptimizer:
+        def __init__(self, name):
+            self.name = name
+
+        def bind_mba_host(self, _host):
+            return None
+
+        def close(self):
+            cleaned.append(self.name)
+
+    names = iter(("released", "remaining"))
+    monkeypatch.setattr(plugin, "native_mba_host_services", lambda: object())
+    monkeypatch.setattr(
+        plugin, "_new_optimizer", lambda _host: FakeOptimizer(next(names))
+    )
+
+    class Host:
+        def require(self, _capability):
+            return object()
+
+    activation = plugin.PLUGIN.activate(
+        PluginActivationContext(
+            identity=PluginIdentity("egglog", None, None, "test"),
+            host=Host(),
+        )
+    )
+    released = activation.create_implementation("egglog-optimizer")
+    activation.create_implementation("egglog-optimizer")
+
+    activation.release_implementation(released)
+    activation.close()
+
+    assert cleaned == ["released", "remaining"]
 
 
 def test_optimizer_close_releases_host_and_transient_state() -> None:

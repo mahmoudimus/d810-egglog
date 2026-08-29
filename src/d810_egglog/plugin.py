@@ -44,12 +44,41 @@ class _Activation:
         if implementation_id != "egglog-optimizer":
             raise ValueError(f"unknown implementation ID: {implementation_id!r}")
         rule = _new_optimizer(self._host)
-        rule.bind_mba_host(self._host)
+        try:
+            rule.bind_mba_host(self._host)
+        except BaseException as error:
+            cleanup_error: BaseException | None = None
+            try:
+                close = getattr(rule, "close", None)
+                if callable(close):
+                    close()
+            except BaseException as cleanup_failure:
+                cleanup_error = cleanup_failure
+            if cleanup_error is not None:
+                raise BaseExceptionGroup(
+                    "Egglog implementation construction and cleanup failed",
+                    [error, cleanup_error],
+                )
+            raise
         self._rules.append(rule)
         return rule
 
     def capability_offers(self) -> tuple[object, ...]:
         return ()
+
+    def release_implementation(self, implementation: object) -> None:
+        """Release one activation-owned rule by exact object identity."""
+
+        for index, rule in enumerate(self._rules):
+            if rule is implementation:
+                del self._rules[index]
+                break
+        else:
+            return
+
+        close = getattr(implementation, "close", None)
+        if callable(close):
+            close()
 
     def close(self) -> None:
         if self._closed:
@@ -58,7 +87,11 @@ class _Activation:
         errors: list[BaseException] = []
         try:
             for rule in self._rules:
-                close = getattr(rule, "close", None)
+                try:
+                    close = getattr(rule, "close", None)
+                except BaseException as exc:
+                    errors.append(exc)
+                    continue
                 if not callable(close):
                     continue
                 try:
