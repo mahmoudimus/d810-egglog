@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 import tomllib
 from pathlib import Path
 
@@ -67,6 +68,166 @@ def test_plugin_activation_binds_one_native_host_and_creates_fresh_rules(
     assert first._host is native_host
     assert second._host is native_host
     assert host.required == [MbaResidualObservationSink]
+
+
+def test_concurrent_exact_releases_do_not_orphan_or_double_clean(monkeypatch):
+    from d810.core.plugins import PluginActivationContext, PluginIdentity
+    from d810_egglog import plugin
+
+    cleaned = []
+
+    class FakeOptimizer:
+        def __init__(self, name):
+            self.name = name
+
+        def bind_mba_host(self, _host):
+            return None
+
+        def close(self):
+            cleaned.append(self)
+
+    names = iter(("first", "second"))
+    monkeypatch.setattr(plugin, "native_mba_host_services", lambda: object())
+    monkeypatch.setattr(
+        plugin,
+        "_new_optimizer",
+        lambda _host: FakeOptimizer(next(names)),
+    )
+    host = type("Host", (), {"require": lambda self, _capability: object()})()
+    activation = plugin.PLUGIN.activate(
+        PluginActivationContext(
+            identity=PluginIdentity("egglog", None, None, "test"),
+            host=host,
+        )
+    )
+    first = activation.create_implementation("egglog-optimizer")
+    second = activation.create_implementation("egglog-optimizer")
+
+    class CoordinatedRules(list):
+        def __init__(self, values):
+            super().__init__(values)
+            self.first_iteration = threading.Event()
+            self.second_iteration = threading.Event()
+            self.allow_first = threading.Event()
+            self.allow_second = threading.Event()
+            self._iteration_count = 0
+            self._iteration_lock = threading.Lock()
+
+        def __iter__(self):
+            with self._iteration_lock:
+                self._iteration_count += 1
+                iteration = self._iteration_count
+            if iteration == 1:
+                self.first_iteration.set()
+                self.allow_first.wait(2)
+            elif iteration == 2:
+                self.second_iteration.set()
+                self.allow_second.wait(2)
+            return super().__iter__()
+
+    rules = CoordinatedRules([first, second])
+    activation._rules = rules
+    errors = []
+
+    def release_second():
+        try:
+            activation.release_implementation(second)
+        except BaseException as error:
+            errors.append(error)
+
+    def release_first():
+        try:
+            activation.release_implementation(first)
+        except BaseException as error:
+            errors.append(error)
+
+    second_thread = threading.Thread(target=release_second)
+    first_thread = threading.Thread(target=release_first)
+    second_thread.start()
+    assert rules.first_iteration.wait(2)
+    first_thread.start()
+    second_iteration_started = rules.second_iteration.wait(2)
+    if second_iteration_started:
+        rules.allow_second.set()
+    rules.allow_first.set()
+    rules.allow_second.set()
+    second_thread.join(2)
+    first_thread.join(2)
+
+    assert not second_thread.is_alive()
+    assert not first_thread.is_alive()
+    assert errors == []
+    assert sorted(cleaned, key=lambda rule: rule.name) == [first, second]
+    assert rules == []
+
+
+def test_concurrent_create_and_close_drains_new_rule_once(monkeypatch):
+    from d810.core.plugins import PluginActivationContext, PluginIdentity
+    from d810_egglog import plugin
+
+    construction_started = threading.Event()
+    allow_construction = threading.Event()
+    close_reached_rules = threading.Event()
+    cleaned = []
+
+    class FakeOptimizer:
+        def bind_mba_host(self, _host):
+            return None
+
+        def close(self):
+            cleaned.append(self)
+
+    class Rules(list):
+        def clear(self):
+            close_reached_rules.set()
+            super().clear()
+
+    def new_optimizer(_host):
+        construction_started.set()
+        assert allow_construction.wait(2)
+        return FakeOptimizer()
+
+    monkeypatch.setattr(plugin, "native_mba_host_services", lambda: object())
+    monkeypatch.setattr(plugin, "_new_optimizer", new_optimizer)
+    host = type("Host", (), {"require": lambda self, _capability: object()})()
+    activation = plugin.PLUGIN.activate(
+        PluginActivationContext(
+            identity=PluginIdentity("egglog", None, None, "test"),
+            host=host,
+        )
+    )
+    activation._rules = Rules()
+    errors = []
+    created = []
+
+    def create():
+        try:
+            created.append(activation.create_implementation("egglog-optimizer"))
+        except BaseException as error:
+            errors.append(error)
+
+    def close():
+        try:
+            activation.close()
+        except BaseException as error:
+            errors.append(error)
+
+    create_thread = threading.Thread(target=create)
+    close_thread = threading.Thread(target=close)
+    create_thread.start()
+    assert construction_started.wait(2)
+    close_thread.start()
+    close_reached_rules.wait(0.2)
+    allow_construction.set()
+    create_thread.join(2)
+    close_thread.join(2)
+
+    assert not create_thread.is_alive()
+    assert not close_thread.is_alive()
+    assert errors == []
+    assert len(created) == 1
+    assert cleaned == created
+    assert activation._rules == []
 
 
 def test_plugin_rejects_unknown_ids_and_construction_after_idempotent_close(

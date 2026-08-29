@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import threading
 from typing import TYPE_CHECKING
 
 from d810.mba.extension_api import MbaResidualObservationSink
@@ -37,31 +38,37 @@ class _Activation:
         self._host = host
         self._rules: list[object] = []
         self._closed = False
+        self._ownership_lock = threading.RLock()
 
     def create_implementation(self, implementation_id: str) -> object:
-        if self._closed:
-            raise RuntimeError("Egglog plugin activation is closed")
         if implementation_id != "egglog-optimizer":
             raise ValueError(f"unknown implementation ID: {implementation_id!r}")
-        rule = _new_optimizer(self._host)
-        try:
-            rule.bind_mba_host(self._host)
-        except BaseException as error:
-            cleanup_error: BaseException | None = None
+        binding_error: BaseException | None = None
+        with self._ownership_lock:
+            if self._closed:
+                raise RuntimeError("Egglog plugin activation is closed")
+            rule = _new_optimizer(self._host)
             try:
-                close = getattr(rule, "close", None)
-                if callable(close):
-                    close()
-            except BaseException as cleanup_failure:
-                cleanup_error = cleanup_failure
-            if cleanup_error is not None:
-                raise BaseExceptionGroup(
-                    "Egglog implementation construction and cleanup failed",
-                    [error, cleanup_error],
-                )
-            raise
-        self._rules.append(rule)
-        return rule
+                rule.bind_mba_host(self._host)
+            except BaseException as error:
+                binding_error = error
+            else:
+                self._rules.append(rule)
+                return rule
+
+        cleanup_error: BaseException | None = None
+        try:
+            close = getattr(rule, "close", None)
+            if callable(close):
+                close()
+        except BaseException as cleanup_failure:
+            cleanup_error = cleanup_failure
+        if cleanup_error is not None:
+            raise BaseExceptionGroup(
+                "Egglog implementation construction and cleanup failed",
+                [binding_error, cleanup_error],
+            )
+        raise binding_error
 
     def capability_offers(self) -> tuple[object, ...]:
         return ()
@@ -69,39 +76,42 @@ class _Activation:
     def release_implementation(self, implementation: object) -> None:
         """Release one activation-owned rule by exact object identity."""
 
-        for index, rule in enumerate(self._rules):
-            if rule is implementation:
-                del self._rules[index]
-                break
-        else:
-            return
+        with self._ownership_lock:
+            if self._closed:
+                return
+            for index, rule in enumerate(self._rules):
+                if rule is implementation:
+                    del self._rules[index]
+                    break
+            else:
+                return
 
         close = getattr(implementation, "close", None)
         if callable(close):
             close()
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        errors: list[BaseException] = []
-        try:
-            for rule in self._rules:
-                try:
-                    close = getattr(rule, "close", None)
-                except BaseException as exc:
-                    errors.append(exc)
-                    continue
-                if not callable(close):
-                    continue
-                try:
-                    close()
-                except BaseException as exc:
-                    errors.append(exc)
-        finally:
+        with self._ownership_lock:
+            if self._closed:
+                return
+            self._closed = True
+            rules = tuple(self._rules)
             self._rules.clear()
             self._context = None
             self._host = None
+        errors: list[BaseException] = []
+        for rule in rules:
+            try:
+                close = getattr(rule, "close", None)
+            except BaseException as exc:
+                errors.append(exc)
+                continue
+            if not callable(close):
+                continue
+            try:
+                close()
+            except BaseException as exc:
+                errors.append(exc)
         if errors:
             raise BaseExceptionGroup("Egglog plugin close failed", errors)
 
