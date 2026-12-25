@@ -69,7 +69,8 @@ jobs:
             # present rather than skipping, so a missing one is a hard failure.
             # setuptools/wheel are for test_task14_packaging, which builds a
             # wheel with --no-build-isolation and so needs them in THIS env.
-            - run: pip install pytest "egglog==13.2.0" import-linter setuptools wheel
+            # Catalogue tests use the core Z3 verifier to certify real rules.
+            - run: pip install pytest "egglog==13.2.0" import-linter setuptools wheel z3-solver
 
             - name: Run unit tests
               env:
@@ -96,15 +97,16 @@ jobs:
 
             - run: pip install pytest "egglog==13.2.0"
 
-            # Explicit list, not an --ignore list: these are exactly the
-            # modules that must keep working without d810. A new test belongs
-            # here only if that is true of it.
+            # test_manifest.py also exercises plugin activation with d810.
+            # Run its independent checks here and the whole module in tests.
             - name: Run d810-free unit tests
               env:
                   PYTHONPATH: src
               run: |
                   pytest -q \
-                    tests/unit/test_manifest.py \
+                    tests/unit/test_manifest.py::test_manifest_has_the_exact_backend_declaration \
+                    tests/unit/test_manifest.py::test_project_metadata_declares_the_runtime_python_floor \
+                    tests/unit/test_manifest.py::test_root_manifest_import_does_not_load_runtime_or_optional_dependencies \
                     tests/unit/test_runtime_probe.py \
                     tests/unit/test_hodur_fixture.py \
                     tests/unit/test_run_egglog_native_performance_ci.py
